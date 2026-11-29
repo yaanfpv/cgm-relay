@@ -45,6 +45,10 @@ import (
 	"tailscale.com/util/eventbus"
 )
 
+// portMappingHelperVar marks the child copy of the test binary that runs the
+// built-in node's port mapping check.
+const portMappingHelperVar = "CGM_RELAY_PORT_MAPPING_CHILD"
+
 // portMappingDisabled asks a real tailscale portmapper client to probe and
 // reports whether it refused because port mapping is switched off. The
 // client's gateway lookup uses a static monitor with no gateway, so a probe
@@ -65,11 +69,27 @@ func portMappingDisabled(t *testing.T) bool {
 // network for a router to map a port on (which makes macOS ask the person to
 // let the app find devices on local networks). The control server is a local
 // fake; the node must still come up as far as asking for a sign-in.
+//
+// The knob is process-wide and the check has to clear it first, a write that
+// would race any reader an earlier node in this process left running, so the
+// check runs in a child copy of this test binary and the parent writes no
+// knob.
 func TestBuiltInNodeRunsWithPortMappingDisabled(t *testing.T) {
-	// The knob is process-wide, so start from a known unset value and leave
-	// it unset for the tests after this one.
+	if os.Getenv(portMappingHelperVar) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestBuiltInNodeRunsWithPortMappingDisabled$")
+		cmd.Env = append(os.Environ(), portMappingHelperVar+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("child run failed: %v\n%s", err, out)
+		}
+		// A child that matched no test would also exit 0.
+		if !strings.Contains(string(out), "--- PASS: TestBuiltInNodeRunsWithPortMappingDisabled") {
+			t.Fatalf("the child did not run the check:\n%s", out)
+		}
+		return
+	}
+	// Start from a known unset value; the child process ends with the check.
 	envknob.Setenv("TS_DISABLE_PORTMAPPER", "")
-	t.Cleanup(func() { envknob.Setenv("TS_DISABLE_PORTMAPPER", "") })
 	if portMappingDisabled(t) {
 		t.Fatal("port mapping is already disabled before the node starts; the check cannot tell")
 	}
@@ -2735,6 +2755,85 @@ func TestPrepareNodeEnvStopsTheNodeLogsLeavingTheMac(t *testing.T) {
 		t.Errorf("prepareNodeEnv left log entries flowing to the log buffer, where they would upload")
 	default:
 		t.Fatalf("the check could not see the logger (control failed):\n%s", out)
+	}
+}
+
+// TestRepeatedNodeStartLeavesProcessSettingsAloneForReaders protects a node
+// still winding down: it reads the process-wide port mapping switch through
+// tailscale's registered knob while the next start runs prepareNodeEnv, and
+// the knob's backing variable is read without a lock, so a start that writes
+// it again once it already holds is a data race. The reader here is a real
+// portmapper client probing in a loop. The test shows the reader has read
+// before each repeat of the settings step, lets it read again after, and
+// relies on the race detector to report a write that overlaps those reads.
+func TestRepeatedNodeStartLeavesProcessSettingsAloneForReaders(t *testing.T) {
+	prevPortmapper := os.Getenv("TS_DISABLE_PORTMAPPER")
+	prevNetmap := os.Getenv("TS_USE_CACHED_NETMAP")
+
+	prepareNodeEnv()
+	if got := os.Getenv("TS_DISABLE_PORTMAPPER"); got != "1" {
+		t.Fatalf("TS_DISABLE_PORTMAPPER = %q after the first start, want \"1\"", got)
+	}
+	if got := os.Getenv("TS_USE_CACHED_NETMAP"); got != "false" {
+		t.Fatalf("TS_USE_CACHED_NETMAP = %q after the first start, want \"false\"", got)
+	}
+
+	var stop atomic.Bool
+	var sawEnabled atomic.Bool
+	// The channel is buffered past anything the loop can queue, so the
+	// reader never waits on the test and no ordering reaches it from the test.
+	reads := make(chan struct{}, 1<<20)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			if !portMappingDisabled(t) {
+				sawEnabled.Store(true)
+			}
+			select {
+			case reads <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		stop.Store(true)
+		wg.Wait()
+		// Restored only where it changed, so the restore is no write a
+		// reader left by an earlier node could race.
+		setEnvknobIfDifferent("TS_DISABLE_PORTMAPPER", prevPortmapper)
+		setEnvknobIfDifferent("TS_USE_CACHED_NETMAP", prevNetmap)
+	})
+
+	// hang ceiling only, not an expectation of how long a read takes
+	hang := time.After(hangCeiling)
+	awaitRead := func() {
+		t.Helper()
+		select {
+		case <-reads:
+		case <-hang:
+			t.Fatal("the reader of the port mapping switch never completed a read")
+		}
+	}
+	awaitRead()
+	for range 5 {
+	drain:
+		for {
+			select {
+			case <-reads:
+			default:
+				break drain
+			}
+		}
+		prepareNodeEnv()
+		// The first read counted may have overlapped the step; the second
+		// began after it, with nothing ordering it against the step's writes.
+		awaitRead()
+		awaitRead()
+	}
+	if sawEnabled.Load() {
+		t.Error("the reader saw port mapping enabled while the settings were being re-applied")
 	}
 }
 
