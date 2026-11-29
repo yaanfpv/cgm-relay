@@ -2738,6 +2738,83 @@ func TestPrepareNodeEnvStopsTheNodeLogsLeavingTheMac(t *testing.T) {
 	}
 }
 
+// TestRepeatedNodeStartLeavesProcessSettingsAloneForReaders protects a node
+// still winding down: it reads the process-wide port mapping switch through
+// tailscale's registered knob while the next start runs prepareNodeEnv, and
+// the knob's backing variable is read without a lock, so a start that writes
+// it again once it already holds is a data race. The reader here is a real
+// portmapper client probing in a loop. The test shows the reader has read
+// before each repeat of the settings step, lets it read again after, and
+// relies on the race detector to report a write that overlaps those reads.
+func TestRepeatedNodeStartLeavesProcessSettingsAloneForReaders(t *testing.T) {
+	prevPortmapper := os.Getenv("TS_DISABLE_PORTMAPPER")
+	prevNetmap := os.Getenv("TS_USE_CACHED_NETMAP")
+
+	prepareNodeEnv()
+	if got := os.Getenv("TS_DISABLE_PORTMAPPER"); got != "1" {
+		t.Fatalf("TS_DISABLE_PORTMAPPER = %q after the first start, want \"1\"", got)
+	}
+	if got := os.Getenv("TS_USE_CACHED_NETMAP"); got != "false" {
+		t.Fatalf("TS_USE_CACHED_NETMAP = %q after the first start, want \"false\"", got)
+	}
+
+	var stop atomic.Bool
+	var sawEnabled atomic.Bool
+	// The channel is buffered past anything the loop can queue, so the
+	// reader never waits on the test and no ordering reaches it from the test.
+	reads := make(chan struct{}, 1<<20)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			if !portMappingDisabled(t) {
+				sawEnabled.Store(true)
+			}
+			select {
+			case reads <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		stop.Store(true)
+		wg.Wait()
+		envknob.Setenv("TS_DISABLE_PORTMAPPER", prevPortmapper)
+		envknob.Setenv("TS_USE_CACHED_NETMAP", prevNetmap)
+	})
+
+	// hang ceiling only, not an expectation of how long a read takes
+	hang := time.After(hangCeiling)
+	awaitRead := func() {
+		t.Helper()
+		select {
+		case <-reads:
+		case <-hang:
+			t.Fatal("the reader of the port mapping switch never completed a read")
+		}
+	}
+	awaitRead()
+	for range 5 {
+	drain:
+		for {
+			select {
+			case <-reads:
+			default:
+				break drain
+			}
+		}
+		prepareNodeEnv()
+		// The first read counted may have overlapped the step; the second
+		// began after it, with nothing ordering it against the step's writes.
+		awaitRead()
+		awaitRead()
+	}
+	if sawEnabled.Load() {
+		t.Error("the reader saw port mapping enabled while the settings were being re-applied")
+	}
+}
+
 // TestEveryTsnetStartCallsPrepareNodeEnvBeforeStart reads the source of the two
 // production tsnet starts, the serving node's realStart and LeaveKeptFolder,
 // and fails when either stops calling prepareNodeEnv before it starts the
