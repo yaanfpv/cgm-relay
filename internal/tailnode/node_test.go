@@ -76,10 +76,15 @@ func portMappingDisabled(t *testing.T) bool {
 // knob.
 func TestBuiltInNodeRunsWithPortMappingDisabled(t *testing.T) {
 	if os.Getenv(portMappingHelperVar) != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestBuiltInNodeRunsWithPortMappingDisabled$")
+		cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestBuiltInNodeRunsWithPortMappingDisabled$")
 		cmd.Env = append(os.Environ(), portMappingHelperVar+"=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
+		out, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatalf("child run failed: %v\n%s", err, out)
+		}
+		// A child that matched no test would also exit 0.
+		if !strings.Contains(string(out), "--- PASS: TestBuiltInNodeRunsWithPortMappingDisabled") {
+			t.Fatalf("the child did not run the check:\n%s", out)
 		}
 		return
 	}
