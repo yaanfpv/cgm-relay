@@ -204,10 +204,24 @@ func (r *signInReceipt) observe(n ipn.Notify) bool {
 // an empty value means on. The node's own logs stay on this Mac: logtail
 // would otherwise upload them to Tailscale's log service, so its uploads are
 // turned off for the whole process.
+//
+// Each setting is written only when it does not already hold the value. The
+// port mapping reader in tailscale reads the setting's backing variable with
+// no lock, and an earlier node's goroutine can still be reading it when the
+// next node starts, so a write that changes nothing would still race it.
 func prepareNodeEnv() {
-	envknob.Setenv("TS_USE_CACHED_NETMAP", "false")
-	envknob.Setenv("TS_DISABLE_PORTMAPPER", "1")
+	setEnvknobIfDifferent("TS_USE_CACHED_NETMAP", "false")
+	setEnvknobIfDifferent("TS_DISABLE_PORTMAPPER", "1")
 	logtail.Disable()
+}
+
+// setEnvknobIfDifferent sets a tailscale setting only when its current value
+// differs. The current value is read from the environment, not through the
+// registered variable a reader may be using.
+func setEnvknobIfDifferent(name, value string) {
+	if envknob.String(name) != value {
+		envknob.Setenv(name, value)
+	}
 }
 
 // awaitSettled waits until settled is closed, and fails when ctx ends first.

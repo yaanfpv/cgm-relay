@@ -45,6 +45,10 @@ import (
 	"tailscale.com/util/eventbus"
 )
 
+// portMappingHelperVar marks the child copy of the test binary that runs the
+// built-in node's port mapping check.
+const portMappingHelperVar = "CGM_RELAY_PORT_MAPPING_CHILD"
+
 // portMappingDisabled asks a real tailscale portmapper client to probe and
 // reports whether it refused because port mapping is switched off. The
 // client's gateway lookup uses a static monitor with no gateway, so a probe
@@ -65,11 +69,22 @@ func portMappingDisabled(t *testing.T) bool {
 // network for a router to map a port on (which makes macOS ask the person to
 // let the app find devices on local networks). The control server is a local
 // fake; the node must still come up as far as asking for a sign-in.
+//
+// The knob is process-wide and the check has to clear it first, a write that
+// would race any reader an earlier node in this process left running, so the
+// check runs in a child copy of this test binary and the parent writes no
+// knob.
 func TestBuiltInNodeRunsWithPortMappingDisabled(t *testing.T) {
-	// The knob is process-wide, so start from a known unset value and leave
-	// it unset for the tests after this one.
+	if os.Getenv(portMappingHelperVar) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestBuiltInNodeRunsWithPortMappingDisabled$")
+		cmd.Env = append(os.Environ(), portMappingHelperVar+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child run failed: %v\n%s", err, out)
+		}
+		return
+	}
+	// Start from a known unset value; the child process ends with the check.
 	envknob.Setenv("TS_DISABLE_PORTMAPPER", "")
-	t.Cleanup(func() { envknob.Setenv("TS_DISABLE_PORTMAPPER", "") })
 	if portMappingDisabled(t) {
 		t.Fatal("port mapping is already disabled before the node starts; the check cannot tell")
 	}
