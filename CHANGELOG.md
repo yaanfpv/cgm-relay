@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the built-in Tailscale and the SQLite driver to their latest releases.
+
 ## [1.1.2] - 2026-11-19
 
 ### Fixed
