@@ -2795,8 +2795,10 @@ func TestRepeatedNodeStartLeavesProcessSettingsAloneForReaders(t *testing.T) {
 	t.Cleanup(func() {
 		stop.Store(true)
 		wg.Wait()
-		envknob.Setenv("TS_DISABLE_PORTMAPPER", prevPortmapper)
-		envknob.Setenv("TS_USE_CACHED_NETMAP", prevNetmap)
+		// Restored only where it changed, so the restore is no write a
+		// reader left by an earlier node could race.
+		setEnvknobIfDifferent("TS_DISABLE_PORTMAPPER", prevPortmapper)
+		setEnvknobIfDifferent("TS_USE_CACHED_NETMAP", prevNetmap)
 	})
 
 	// hang ceiling only, not an expectation of how long a read takes
